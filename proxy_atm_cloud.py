@@ -795,6 +795,56 @@ def get_cruises():
 # ==========================================================================
 
 
+# ============================ ANSA (ultima ora) ============================
+# Ultimo titolo del feed RSS "Ultima ora" di ANSA. Accenti ridotti ad ASCII per
+# il font del pannello. Thread in background; GET /ansa -> {"title": "..."}.
+ANSA_RSS     = "https://www.ansa.it/sito/notizie/topnews/topnews_rss.xml"
+ANSA_REFRESH = 180
+_ansa_cache = ""
+_ansa_lock = threading.Lock()
+
+
+def _compute_ansa():
+    try:
+        r = cf.get(ANSA_RSS, timeout=10)
+        if r.status_code != 200:
+            print(f"[ansa] status {r.status_code}")
+            return None
+        item = re.search(r'<item>(.*?)</item>', r.text, re.S)
+        if not item:
+            return None
+        t = re.search(r'<title>\s*(?:<!\[CDATA\[(.*?)\]\]>|(.*?))\s*</title>', item.group(1), re.S)
+        if not t:
+            return None
+        title = re.sub(r'\s+', ' ', (t.group(1) or t.group(2) or '')).strip()
+        for a, b in [('&amp;', '&'), ('&quot;', '"'), ('&apos;', "'"),
+                     ('&lt;', '<'), ('&gt;', '>'), ('&#39;', "'")]:
+            title = title.replace(a, b)
+        # accenti -> ASCII (il font del pannello non ha caratteri accentati)
+        import unicodedata
+        title = unicodedata.normalize('NFKD', title).encode('ascii', 'ignore').decode('ascii')
+        return title or None
+    except Exception as ex:
+        print(f"[ansa] fetch fallito: {ex}")
+        return None
+
+
+def _ansa_thread():
+    global _ansa_cache
+    while True:
+        r = _compute_ansa()
+        if r:
+            with _ansa_lock:
+                _ansa_cache = r
+        time.sleep(ANSA_REFRESH)
+
+
+def get_ansa():
+    with _ansa_lock:
+        return _ansa_cache
+# ==========================================================================
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         print(f"[{self.address_string()}] {fmt % args}")
@@ -901,6 +951,16 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
+        # --- ANSA ultima ora (ultimo titolo) ---
+        if parts and parts[0] == 'ansa':
+            body = json.dumps({"title": get_ansa()}).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', len(body))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         if len(parts) < 2 or parts[0] != 'atm':
             self.send_response(404)
             self.end_headers()
@@ -991,5 +1051,6 @@ if __name__ == '__main__':
     threading.Thread(target=_planes_thread, daemon=True).start()
     threading.Thread(target=_metar_thread, daemon=True).start()
     threading.Thread(target=_ferries_thread, daemon=True).start()
+    threading.Thread(target=_ansa_thread, daemon=True).start()
     print(f"Proxy avviato su http://0.0.0.0:{PORT}  (/atm | /ships | /planes | /metar | /ferries)")
     HTTPServer(('0.0.0.0', PORT), Handler).serve_forever()
